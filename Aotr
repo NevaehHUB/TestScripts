@@ -1,0 +1,653 @@
+-- Astra v45 (Obsidian UI). Nothing touches the game until a toggle is switched on.
+-- RightShift = menu, K = auto farm. Unload: Settings tab, or getgenv().AstraUnload()
+
+local env = (typeof(getgenv) == "function" and getgenv()) or _G
+if type(env.AstraUnload) == "function" then pcall(env.AstraUnload) end
+if type(_G.AstraUnload) == "function" then pcall(_G.AstraUnload) end
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local TeleportService = game:GetService("TeleportService")
+local player = Players.LocalPlayer
+
+--==============================================================
+-- Game data. Seen live in place 13379349730: remote paths, Titans, Nape,
+-- Blade_1..7, Left_1..3, Refill. NOT confirmed: the remote arguments (from v43).
+--==============================================================
+local Config = {
+	LobbyPlaceId = 14916516914,
+	SavedScript = "astra_v45.lua", -- in the executor workspace, for "Reload after teleport"
+	Damage = { Missions = 15000, Waves = 150000, Raids = 75000 },
+	CritMultiplier = 20,
+	MaxHitsPerSecond = 60,
+	MissLimit = 25, -- hits without any health change before a titan is skipped
+	SkipSeconds = 10,
+	ReloadRetry = 3,
+	StationScanInterval = 30,
+	RetryAfterIdle = 8,
+	RetryCooldown = 30,
+}
+
+--==============================================================
+-- UI library
+--==============================================================
+local REPO = "https://raw.githubusercontent.com/deividcomsono/Obsidian/main/"
+
+local function fetch(path)
+	local ok, result = pcall(function()
+		local chunk, err = loadstring(game:HttpGet(REPO .. path))
+		if not chunk then error(err) end
+		return chunk()
+	end)
+	if not ok then warn("[Astra] failed to load " .. path .. ": " .. tostring(result)) end
+	return ok and result or nil
+end
+
+local Library = fetch("Library.lua")
+if not Library then return end
+local ThemeManager = fetch("addons/ThemeManager.lua")
+local SaveManager = fetch("addons/SaveManager.lua")
+local Toggles, Options = Library.Toggles, Library.Options
+
+local alive = true
+local connections = {}
+
+local function notify(title, text, seconds)
+	if alive then Library:Notify({ Title = title, Description = text, Time = seconds or 4 }) end
+end
+
+-- Always yields, so no loop here can freeze the client.
+local function every(seconds, name, fn)
+	task.spawn(function()
+		local lastError
+		while alive do
+			local ok, err = pcall(fn)
+			if not ok and err ~= lastError then
+				lastError = err
+				warn("[Astra] " .. name .. ": " .. tostring(err))
+			end
+			task.wait(seconds)
+		end
+	end)
+end
+
+local function on(id)
+	return alive and Toggles[id] ~= nil and Toggles[id].Value == true
+end
+
+--==============================================================
+-- Game lookups
+--==============================================================
+local function getRemote(name, class)
+	local assets = ReplicatedStorage:FindFirstChild("Assets")
+	local folder = assets and assets:FindFirstChild("Remotes")
+	local remote = folder and folder:FindFirstChild(name)
+	return remote and remote:IsA(class) and remote or nil
+end
+
+local function post(...)
+	local remote = getRemote("POST", "RemoteEvent")
+	if not remote then return false end
+	remote:FireServer(...)
+	return true
+end
+
+-- InvokeServer may never return, so it runs in its own thread.
+local function invoke(...)
+	local remote = getRemote("GET", "RemoteFunction")
+	if not remote then return end
+	local args = table.pack(...)
+	task.spawn(function()
+		pcall(function() remote:InvokeServer(table.unpack(args, 1, args.n)) end)
+	end)
+end
+
+local function getCharacter()
+	local char = player.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if root and hum and hum.Health > 0 then return char, root, hum end
+	return nil
+end
+
+local function getNape(titan)
+	local boxes = titan:FindFirstChild("Hitboxes")
+	local hit = boxes and boxes:FindFirstChild("Hit")
+	local nape = hit and hit:FindFirstChild("Nape")
+	return nape and nape:IsA("BasePart") and nape or nil
+end
+
+local skipUntil = setmetatable({}, { __mode = "k" })
+
+local function getTargets(origin, limit)
+	local list = {}
+	local folder = workspace:FindFirstChild("Titans")
+	if not folder then return list, 0 end
+	local living = 0
+	for _, titan in ipairs(folder:GetChildren()) do
+		local hum = titan:FindFirstChildOfClass("Humanoid")
+		local nape = hum and hum.Health > 0 and getNape(titan)
+		if nape then
+			living = living + 1
+			if (skipUntil[titan] or 0) < os.clock() then
+				table.insert(list, { titan = titan, hum = hum, nape = nape, dist = (nape.Position - origin).Magnitude })
+			end
+		end
+	end
+	table.sort(list, function(a, b) return a.dist < b.dist end)
+	for i = #list, limit + 1, -1 do list[i] = nil end
+	return list, living
+end
+
+--==============================================================
+-- Movement: one Heartbeat mover (no teleport, no tweens to wait on)
+--==============================================================
+local goal, mover, stoodHumanoid
+
+local function stopMoving()
+	goal = nil
+	if mover then mover:Disconnect(); mover = nil end
+	if stoodHumanoid then
+		local hum = stoodHumanoid
+		stoodHumanoid = nil
+		pcall(function() hum.PlatformStand = false end)
+	end
+end
+
+local function moveTo(position)
+	goal = position
+	if mover then return end
+	mover = RunService.Heartbeat:Connect(function(dt)
+		local _, root, hum = getCharacter()
+		if not root or not goal then return end
+		if stoodHumanoid ~= hum then
+			stoodHumanoid = hum
+			hum.PlatformStand = true
+		end
+		local offset = goal - root.Position
+		local step = Options.MoveSpeed.Value * dt
+		local nextPos = offset.Magnitude <= step and goal or root.Position + offset.Unit * step
+		root.CFrame = CFrame.new(nextPos) * root.CFrame.Rotation
+		root.AssemblyLinearVelocity = Vector3.zero
+		root.AssemblyAngularVelocity = Vector3.zero
+	end)
+end
+
+local function arrived(tolerance)
+	local _, root = getCharacter()
+	return root ~= nil and goal ~= nil and (goal - root.Position).Magnitude <= tolerance
+end
+
+local function travel(position, timeout)
+	moveTo(position)
+	local deadline = os.clock() + timeout
+	while on("AutoFarm") and os.clock() < deadline do
+		if arrived(3) then return true end
+		task.wait()
+	end
+	return false
+end
+
+--==============================================================
+-- Nape size (only current targets, restored afterwards)
+--==============================================================
+local originalNapes = {}
+
+local function restoreNapes()
+	for nape, saved in pairs(originalNapes) do
+		if nape.Parent then
+			pcall(function()
+				nape.Size = saved.size
+				nape.CanCollide = saved.collide
+			end)
+		end
+	end
+	table.clear(originalNapes)
+end
+
+local function expandNape(nape)
+	if not on("ExpandNape") then return end
+	if not originalNapes[nape] then
+		originalNapes[nape] = { size = nape.Size, collide = nape.CanCollide }
+	end
+	local s = Options.NapeSize.Value
+	local size = Vector3.new(s, s, s)
+	if nape.Size ~= size then
+		nape.Size = size
+		nape.CanCollide = false
+	end
+end
+
+--==============================================================
+-- Blades. Utilities.Blades: Broken == true is broken, nil is intact.
+-- Spare sets are Left_1..3 in the rig; attribute Used == nil means available.
+--==============================================================
+local function getBlades()
+	local char = player.Character
+	local rig = char and char:FindFirstChild("Rig_" .. player.Name)
+	local hand = rig and rig:FindFirstChild("LeftHand")
+	if not hand then return nil end
+	local intact, total, sets = 0, 0, 0
+	for i = 1, 7 do
+		local blade = hand:FindFirstChild("Blade_" .. i)
+		if blade then
+			total = total + 1
+			if blade:GetAttribute("Broken") ~= true then intact = intact + 1 end
+		end
+	end
+	for i = 1, 3 do
+		local spare = rig:FindFirstChild("Left_" .. i, true)
+		if spare and spare:GetAttribute("Used") == nil then sets = sets + 1 end
+	end
+	if total == 0 then return nil end -- not using blades
+	return intact, sets
+end
+
+local stations, lastStationScan = {}, -math.huge
+
+local function nearestStation(origin)
+	if os.clock() - lastStationScan > Config.StationScanInterval then
+		lastStationScan = os.clock()
+		stations = {}
+		for _, part in ipairs(workspace:GetDescendants()) do
+			if part.Name == "Refill" and part:IsA("BasePart") then table.insert(stations, part) end
+		end
+	end
+	local best, bestDist
+	for _, part in ipairs(stations) do
+		if part.Parent then
+			local dist = (part.Position - origin).Magnitude
+			if not bestDist or dist < bestDist then best, bestDist = part, dist end
+		end
+	end
+	return best
+end
+
+local nextReload = 0
+
+local function needsReload()
+	local intact = getBlades()
+	return intact ~= nil and intact <= Options.ReloadAt.Value and os.clock() >= nextReload
+end
+
+local function reloadBlades()
+	nextReload = os.clock() + Config.ReloadRetry
+	local before, sets = getBlades()
+	if not before then return false end
+
+	if sets == 0 then
+		local _, root = getCharacter()
+		local station = root and nearestStation(root.Position)
+		if not station then return false end
+		if on("AutoFarm") and not travel(station.Position + Vector3.new(0, 5, 0), 20) then return false end
+		post("Attacks", "Reload", station)
+		task.wait(2)
+	end
+
+	invoke("Blades", "Reload")
+	local deadline = os.clock() + 1.5
+	while alive and os.clock() < deadline do
+		local now = getBlades()
+		if now and now > before then return true end
+		task.wait(0.1)
+	end
+	nextReload = os.clock() + Config.ReloadRetry
+	return false
+end
+
+--==============================================================
+-- Farm
+--==============================================================
+local kills, status = 0, "Idle"
+local misses = setmetatable({}, { __mode = "k" })
+local lastHealth = setmetatable({}, { __mode = "k" })
+local budget, budgetAt = 0, os.clock()
+
+local function takeHit()
+	local now = os.clock()
+	budget = math.min(Config.MaxHitsPerSecond / 4, budget + (now - budgetAt) * Config.MaxHitsPerSecond)
+	budgetAt = now
+	if budget < 1 then return false end
+	budget = budget - 1
+	return true
+end
+
+local function attack(targets)
+	local damage = Config.Damage[Options.FarmMode.Value] * Config.CritMultiplier
+	if not post("Attacks", "Slash", true) then
+		status = "POST remote not found"
+		return
+	end
+	local fired = {}
+	for _ = 1, Options.HitsPerTitan.Value do
+		for _, t in ipairs(targets) do
+			if t.nape.Parent and t.hum.Health > 0 and takeHit() then
+				post("Hitboxes", "Register", t.nape, damage, 1)
+				fired[t] = (fired[t] or 0) + 1
+			end
+		end
+	end
+	task.wait(0.1)
+	for t, count in pairs(fired) do
+		local health = t.hum.Health
+		local previous = lastHealth[t.titan] or t.hum.MaxHealth
+		lastHealth[t.titan] = health
+		if health <= 0 then
+			kills = kills + 1
+			if on("KillNotify") then notify("Titan down", "Kills: " .. kills, 2) end
+		elseif health < previous then
+			misses[t.titan] = 0
+		else
+			misses[t.titan] = (misses[t.titan] or 0) + count
+			if misses[t.titan] >= Config.MissLimit then
+				misses[t.titan] = 0
+				skipUntil[t.titan] = os.clock() + Config.SkipSeconds
+				status = "Hits not registering"
+				warn("[Astra] " .. Config.MissLimit .. " hits, no health change: the server is not accepting them")
+			end
+		end
+	end
+end
+
+local function findButton(word)
+	local gui = player:FindFirstChildOfClass("PlayerGui")
+	if not gui then return nil end
+	for _, obj in ipairs(gui:GetDescendants()) do
+		if obj:IsA("GuiButton") and obj.Visible then
+			local text = obj:IsA("TextButton") and obj.Text or ""
+			if (obj.Name .. " " .. text):lower():find(word, 1, true) then
+				local shown, parent = true, obj.Parent
+				while parent and parent ~= gui do
+					if (parent:IsA("GuiObject") and not parent.Visible) or (parent:IsA("ScreenGui") and not parent.Enabled) then
+						shown = false
+						break
+					end
+					parent = parent.Parent
+				end
+				if shown then return obj end
+			end
+		end
+	end
+	return nil
+end
+
+local function press(button)
+	if typeof(firesignal) ~= "function" then return end
+	pcall(firesignal, button.MouseButton1Click)
+	pcall(firesignal, button.Activated)
+end
+
+local lastTitan, lastRetry = os.clock(), -math.huge
+
+local function farmStep()
+	if not on("AutoFarm") then
+		lastTitan = os.clock()
+		return
+	end
+	local _, root = getCharacter()
+	if not root then
+		status = "Waiting for character"
+		return
+	end
+
+	if on("AutoReload") and needsReload() then
+		status = "Reloading"
+		if not reloadBlades() then status = "Reload failed" end
+		return
+	end
+
+	local multi = Options.TargetMode.Value
+	local limit = multi == "Nearest" and 1 or multi == "Multi" and Options.MaxTargets.Value or 100
+	local targets, living = getTargets(root.Position, limit)
+	if living > 0 then lastTitan = os.clock() end
+
+	if #targets == 0 then
+		if living == 0 then status = "No titans" end
+		if living == 0 and on("AutoRetry") and os.clock() - lastTitan > Config.RetryAfterIdle
+			and os.clock() - lastRetry > Config.RetryCooldown then
+			local button = findButton("retry") or findButton("restart")
+			if button then
+				lastRetry = os.clock()
+				press(button)
+			end
+		end
+		return
+	end
+
+	for _, t in ipairs(targets) do expandNape(t.nape) end
+	local first = targets[1]
+	local lead = first.nape.AssemblyLinearVelocity * Options.LeadAim.Value
+	moveTo(first.nape.Position + lead + Vector3.new(0, Options.HoverHeight.Value, 0))
+	if not arrived(15) then
+		status = "Moving to titan"
+		return
+	end
+	status = "Attacking " .. #targets
+	attack(targets)
+	task.wait(Options.AttackDelay.Value)
+end
+
+local function stopFarm()
+	stopMoving()
+	restoreNapes()
+	status = "Idle"
+end
+
+--==============================================================
+-- Character
+--==============================================================
+local savedHealth
+
+local function restoreHealth()
+	if not savedHealth then return end
+	local saved = savedHealth
+	savedHealth = nil
+	pcall(function()
+		saved.hum.MaxHealth = saved.max
+		saved.hum.Health = math.min(saved.health, saved.max)
+	end)
+end
+
+local function escapeGrab()
+	local char = getCharacter()
+	if not char then return end
+	for _, obj in ipairs(char:GetChildren()) do
+		if obj:IsA("StringValue") and obj.Name:lower():find("state", 1, true) then
+			local value = obj.Value:lower()
+			if value:find("grab", 1, true) or value:find("caught", 1, true) then
+				post("Attacks", "Escape", true)
+				return
+			end
+		end
+	end
+end
+
+local function claimAchievements()
+	for _, args in ipairs({
+		{ "Achievements", "ClaimAll" }, { "Achievements", "Claim", "All" }, { "Achievements", "Claim" },
+		{ "ClaimAllAchievements" }, { "ClaimAll" },
+	}) do
+		post(table.unpack(args))
+		task.wait(0.2)
+	end
+end
+
+--==============================================================
+-- Interface
+--==============================================================
+local Window = Library:CreateWindow({
+	Title = "Astra",
+	Footer = "v45",
+	NotifySide = "Right",
+	ShowCustomCursor = false,
+	Center = true,
+	AutoShow = true,
+})
+
+local Tabs = {
+	Farm = Window:AddTab("Farm", "swords"),
+	Player = Window:AddTab("Player", "user"),
+	Match = Window:AddTab("Match", "flag"),
+	Settings = Window:AddTab("Settings", "settings"),
+}
+
+local Main = Tabs.Farm:AddLeftGroupbox("Auto Farm", "swords")
+Main:AddToggle("AutoFarm", {
+	Text = "Auto farm",
+	Default = false,
+	Callback = function(value) if not value then stopFarm() end end,
+}):AddKeyPicker("FarmKey", { Default = "K", Mode = "Toggle", SyncToggleState = true, Text = "Auto farm" })
+Main:AddDropdown("FarmMode", { Text = "Mode", Values = { "Missions", "Waves", "Raids" }, Default = "Missions" })
+Main:AddDropdown("TargetMode", { Text = "Targets", Values = { "Nearest", "Multi", "All" }, Default = "Nearest" })
+Main:AddSlider("MaxTargets", { Text = "Max targets (Multi)", Default = 5, Min = 1, Max = 15, Rounding = 0 })
+
+local Status = Tabs.Farm:AddLeftGroupbox("Status", "activity")
+Status:AddLabel("StatusLabel", { Text = "Idle", DoesWrap = true })
+Status:AddToggle("KillNotify", { Text = "Kill notifications", Default = false })
+Status:AddButton({ Text = "Reset kills", Func = function() kills = 0 end })
+
+local Combat = Tabs.Farm:AddRightGroupbox("Combat", "crosshair")
+Combat:AddSlider("HitsPerTitan", { Text = "Hits per attack", Default = 1, Min = 1, Max = 10, Rounding = 0 })
+Combat:AddSlider("AttackDelay", { Text = "Attack delay", Default = 0.15, Min = 0.05, Max = 1, Rounding = 2, Suffix = "s" })
+Combat:AddSlider("LeadAim", { Text = "Lead aim", Default = 0.08, Min = 0, Max = 0.3, Rounding = 2, Suffix = "s" })
+Combat:AddToggle("ExpandNape", {
+	Text = "Expand nape", Default = false,
+	Callback = function(value) if not value then restoreNapes() end end,
+})
+Combat:AddSlider("NapeSize", { Text = "Nape size", Default = 80, Min = 10, Max = 80, Rounding = 0 })
+
+local Movement = Tabs.Farm:AddRightGroupbox("Movement", "move")
+Movement:AddSlider("HoverHeight", { Text = "Hover height", Default = 200, Min = 5, Max = 250, Rounding = 0 })
+Movement:AddSlider("MoveSpeed", { Text = "Move speed", Default = 300, Min = 50, Max = 1000, Rounding = 0 })
+
+local Blades = Tabs.Player:AddLeftGroupbox("Blades", "sword")
+Blades:AddToggle("AutoReload", { Text = "Auto reload", Default = true })
+Blades:AddSlider("ReloadAt", { Text = "Reload at segments left", Default = 0, Min = 0, Max = 6, Rounding = 0 })
+Blades:AddButton({
+	Text = "Reload now",
+	Func = function()
+		task.spawn(function()
+			local ok = reloadBlades()
+			notify("Blades", ok and "Reloaded" or "No change (already full, or too far from a refill)")
+		end)
+	end,
+})
+
+local Survival = Tabs.Player:AddRightGroupbox("Survival", "shield")
+Survival:AddToggle("EscapeGrab", { Text = "Auto escape grab", Default = true })
+Survival:AddToggle("Godmode", {
+	Text = "Godmode (client side)", Default = false,
+	Tooltip = "Only changes health on your client. The server can still kill you.",
+	Callback = function(value) if not value then restoreHealth() end end,
+})
+
+local Match = Tabs.Match:AddLeftGroupbox("Match", "flag")
+Match:AddToggle("AutoRetry", { Text = "Auto retry", Default = false })
+Match:AddToggle("SkipCutscene", { Text = "Skip cutscenes", Default = false })
+Match:AddButton({
+	Text = "Return to lobby",
+	DoubleClick = true,
+	Func = function()
+		Toggles.AutoFarm:SetValue(false)
+		local ok, err = pcall(function() TeleportService:Teleport(Config.LobbyPlaceId, player) end)
+		if not ok then notify("Lobby", tostring(err)) end
+	end,
+})
+
+local Account = Tabs.Match:AddRightGroupbox("Account", "trophy")
+Account:AddToggle("AutoClaim", { Text = "Auto claim achievements", Default = false })
+Account:AddButton({ Text = "Claim now", Func = function() task.spawn(claimAchievements) end })
+Account:AddButton({
+	Text = "Check ban attributes",
+	Func = function()
+		local found = {}
+		for _, name in ipairs({ "Banned", "ShadowBanned", "IsBanned", "BanStatus", "ShadowBan" }) do
+			local value = player:GetAttribute(name)
+			if value ~= nil then table.insert(found, name .. " = " .. tostring(value)) end
+		end
+		notify("Ban attributes", #found > 0 and table.concat(found, "\n") or "None set. This does not prove you are clear.", 8)
+	end,
+})
+Account:AddButton({
+	Text = "Reload after teleport",
+	Tooltip = "Queues " .. Config.SavedScript .. " from the executor workspace for the next teleport",
+	Func = function()
+		if typeof(queue_on_teleport) ~= "function" or typeof(isfile) ~= "function" or not isfile(Config.SavedScript) then
+			notify("Reload after teleport", "Save the script as " .. Config.SavedScript .. " in the executor workspace first.", 6)
+			return
+		end
+		queue_on_teleport('if not game:IsLoaded() then game.Loaded:Wait() end loadstring(readfile("' .. Config.SavedScript .. '"))()')
+		notify("Reload after teleport", "Queued for the next teleport.")
+	end,
+})
+
+local Menu = Tabs.Settings:AddLeftGroupbox("Menu", "wrench")
+Menu:AddLabel("Menu key"):AddKeyPicker("MenuKeybind", { Default = "RightShift", NoUI = true, Text = "Menu key" })
+Menu:AddButton({ Text = "Unload", Func = function() Library:Unload() end })
+Library.ToggleKeybind = Options.MenuKeybind
+
+--==============================================================
+-- Unload
+--==============================================================
+Library:OnUnload(function()
+	alive = false
+	for _, c in ipairs(connections) do c:Disconnect() end
+	stopFarm()
+	restoreHealth()
+	env.AstraUnload = nil
+end)
+env.AstraUnload = function() Library:Unload() end
+
+--==============================================================
+-- Loops
+--==============================================================
+every(0.05, "farm", farmStep)
+
+every(0.3, "status", function()
+	local intact, sets = getBlades()
+	local blades = intact and (intact .. "/7, " .. sets .. " spare") or "none"
+	Options.StatusLabel:SetText(status .. "\nKills: " .. kills .. "\nBlades: " .. blades)
+	if on("AutoFarm") and on("EscapeGrab") then escapeGrab() end
+end)
+
+every(0.1, "godmode", function()
+	if not on("Godmode") then return end
+	local _, _, hum = getCharacter()
+	if not hum then return end
+	if not savedHealth or savedHealth.hum ~= hum then
+		savedHealth = { hum = hum, max = hum.MaxHealth, health = hum.Health }
+	end
+	hum.MaxHealth = 1e9
+	hum.Health = 1e9
+end)
+
+every(1, "cutscene", function()
+	local button = on("SkipCutscene") and findButton("skip")
+	if button then press(button) end
+end)
+
+every(20, "achievements", function()
+	if on("AutoClaim") then claimAchievements() end
+end)
+
+table.insert(connections, player.CharacterRemoving:Connect(stopMoving))
+
+--==============================================================
+-- Themes and configs. Farm state is never saved, so it cannot start on load.
+--==============================================================
+if ThemeManager then
+	ThemeManager:SetLibrary(Library)
+	ThemeManager:SetFolder("AstraObsidian")
+	ThemeManager:ApplyToTab(Tabs.Settings)
+end
+if SaveManager then
+	SaveManager:SetLibrary(Library)
+	SaveManager:IgnoreThemeSettings()
+	SaveManager:SetIgnoreIndexes({ "MenuKeybind", "AutoFarm", "FarmKey" })
+	SaveManager:SetFolder("AstraObsidian/game")
+	SaveManager:BuildConfigSection(Tabs.Settings)
+	SaveManager:LoadAutoloadConfig()
+end
+
+notify("Astra", "Loaded. K toggles the farm, RightShift hides the menu.")
